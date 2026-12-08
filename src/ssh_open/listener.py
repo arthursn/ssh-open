@@ -7,10 +7,6 @@ from urllib.parse import parse_qs, urlparse
 
 from .protocol import OpenResponse, PingRequest, deserialize_request
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
 log = logging.getLogger(__name__)
 
 
@@ -49,7 +45,7 @@ def open_url_on_host(url: str) -> None:
 
 
 class TunnelManager:
-    def __init__(self, timeout: int, ssh_host: str):
+    def __init__(self, timeout: float, ssh_host: str):
         self.timeout = timeout
         self.ssh_host = ssh_host
         # port -> asyncio.Task
@@ -58,30 +54,67 @@ class TunnelManager:
     async def forward_port(self, port: int) -> None:
         if port in self._tunnels and not self._tunnels[port].done():
             log.info(f"Port {port} already forwarded, resetting timer.")
-            self._tunnels[port].cancel()
+            old = self._tunnels[port]
+            old.cancel()
+            # Wait for the old tunnel to release the port before rebinding it.
+            with contextlib.suppress(asyncio.CancelledError):
+                await old
 
         self._tunnels[port] = asyncio.create_task(self._tunnel_with_timeout(port))
 
     async def _tunnel_with_timeout(self, port: int) -> None:
         log.info(f"Opening forward tunnel for port {port} (timeout: {self.timeout}s)")
+        # The tunnel shares the user's terminal with the interactive session:
+        # keep it off stdin/stdout and capture stderr so it can't print over it.
         proc = await asyncio.create_subprocess_exec(
             "ssh",
+            "-n",  # stdin from /dev/null
             "-N",  # no remote command
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "ExitOnForwardFailure=yes",
             "-L",
             f"{port}:localhost:{port}",
             self.ssh_host,
-            # stdout=asyncio.subprocess.DEVNULL,
-            # stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
+        terminated = False
         try:
             await asyncio.wait_for(proc.wait(), timeout=self.timeout)
         except TimeoutError:
             log.info(f"Tunnel timeout reached for port {port}, closing.")
         finally:
             # Process may have already exited.
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            self._tunnels.pop(port, None)
+            if proc.returncode is None:
+                terminated = True
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+            if self._tunnels.get(port) is asyncio.current_task():
+                self._tunnels.pop(port)
+            await self._log_tunnel_exit(port, proc, terminated)
+
+    @staticmethod
+    async def _log_tunnel_exit(
+        port: int, proc: asyncio.subprocess.Process, terminated: bool
+    ) -> None:
+        stderr = b""
+        with contextlib.suppress(Exception):
+            if proc.stderr is not None:
+                stderr = await asyncio.wait_for(proc.stderr.read(), timeout=5)
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        message = stderr.decode(errors="replace").strip()
+        if not terminated and proc.returncode:
+            # The tunnel died on its own (e.g. port already in use): surface it.
+            detail = f": {message}" if message else ""
+            log.warning(
+                f"Tunnel for port {port} exited with code {proc.returncode}{detail}"
+            )
+        else:
+            if message:
+                log.debug(f"Tunnel for port {port} stderr: {message}")
             log.info(f"Tunnel for port {port} closed.")
 
 
@@ -103,7 +136,7 @@ class Listener:
         writer: asyncio.StreamWriter,
     ) -> None:
         addr = writer.get_extra_info("peername")
-        log.info(f"Connection from {addr}")
+        log.debug(f"Connection from {addr}")
         try:
             raw = await reader.readline()
             if not raw:

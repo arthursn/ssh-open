@@ -28,6 +28,21 @@ ssho user@remote-host
 ssho -p 2222 user@remote-host
 ```
 
+## Logging
+
+`ssho` shares your terminal with the remote shell, so it keeps quiet there: only warnings and errors (e.g. a tunnel that failed to bind) are printed. Everything else (URLs received, tunnels opened and closed) goes to a rotating log file, by default `~/.local/state/ssh-open/log/ssh-open.log` on Linux (platform-specific elsewhere, see `ssho --help`):
+
+```bash
+tail -f ~/.local/state/ssh-open/log/ssh-open.log
+```
+
+- `--verbose`: also print informational messages to the terminal (and debug messages to the file)
+- `--log-file PATH`: log somewhere else
+
+Both can be set in `config.toml` as `verbose = true` and `log_file = "..."`. Only long options are used so that short ones like `-v` still go to `ssh`.
+
+On the remote, opening a URL prints a single line to stderr, e.g. `ssh-open: opened on host (forwarded ports: 8080)`.
+
 ## Requirements
 
 - Python 3.11+

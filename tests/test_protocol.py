@@ -2,7 +2,12 @@ import json
 
 import pytest
 
-from ssh_open.protocol import OpenRequest, OpenResponse, PingRequest, deserialize_request
+from ssh_open.protocol import (
+    OpenRequest,
+    OpenResponse,
+    PingRequest,
+    deserialize_request,
+)
 
 
 def test_request_round_trip():
