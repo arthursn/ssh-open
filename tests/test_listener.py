@@ -76,3 +76,69 @@ def test_listener_answers_ping(opened):
     assert b'"success": true' in response.serialize()
     assert response.success is True
     assert opened == []
+
+
+class _FakeProc:
+    def __init__(self, returncode=None, stderr=b""):
+        self.returncode = returncode
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_data(stderr)
+        self.stderr.feed_eof()
+        self._done = asyncio.Event()
+        if returncode is not None:
+            self._done.set()
+
+    async def wait(self):
+        await self._done.wait()
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = -15
+        self._done.set()
+
+
+def _run_tunnel(monkeypatch, returncode=None, stderr=b"", timeout: float = 0.05):
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _FakeProc(returncode, stderr)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def main():
+        manager = listener_module.TunnelManager(timeout, "example-host")
+        await manager.forward_port(8080)
+        await manager._tunnels[8080]
+        return manager
+
+    return asyncio.run(main()), calls
+
+
+def test_tunnel_does_not_touch_the_terminal(monkeypatch):
+    manager, calls = _run_tunnel(monkeypatch)
+
+    [(args, kwargs)] = calls
+    assert "-n" in args
+    assert args[args.index("-L") + 1] == "8080:localhost:8080"
+    assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+    assert kwargs["stdout"] == asyncio.subprocess.DEVNULL
+    assert kwargs["stderr"] == asyncio.subprocess.PIPE
+    assert manager._tunnels == {}
+
+
+def test_tunnel_timeout_is_not_a_warning(monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+    _run_tunnel(monkeypatch, stderr=b"Killed by signal 15.")
+
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "Tunnel for port 8080 closed." in caplog.text
+
+
+def test_tunnel_failure_is_a_warning(monkeypatch, caplog):
+    _run_tunnel(
+        monkeypatch, returncode=255, stderr=b"bind [127.0.0.1]:8080: Address in use"
+    )
+
+    [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "Address in use" in warning.getMessage()

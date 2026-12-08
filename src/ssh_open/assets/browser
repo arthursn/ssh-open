@@ -17,4 +17,23 @@ SSH_OPEN_SOCK=$("$HOME/.ssh-open/find-sock") || {
 }
 
 # The listener replies and closes the connection, so nc exits on its own.
-printf '%s\n' "{\"url\": \"$URL\", \"version\": 1}" | nc -U "$SSH_OPEN_SOCK"
+RESP=$(printf '%s\n' "{\"url\": \"$URL\", \"version\": 1}" | nc -U "$SSH_OPEN_SOCK")
+
+# Reply is a one-line JSON OpenResponse, e.g.
+# {"success": true, "forwarded_ports": [8080], "error": null, "version": 1}
+# Messages go to stderr so callers reading $BROWSER's stdout aren't affected.
+case "$RESP" in
+    *'"success": true'*)
+        PORTS=$(printf '%s' "$RESP" | sed -n 's/.*"forwarded_ports": \[\([^]]*\)\].*/\1/p')
+        if [ -n "$PORTS" ]; then
+            echo "ssh-open: opened on host (forwarded ports: $PORTS)" >&2
+        else
+            echo "ssh-open: opened on host" >&2
+        fi
+        ;;
+    *)
+        ERR=$(printf '%s' "$RESP" | sed -n 's/.*"error": "\([^"]*\)".*/\1/p')
+        echo "ssh-open: failed to open URL on host: ${ERR:-no reply from listener}" >&2
+        exit 1
+        ;;
+esac

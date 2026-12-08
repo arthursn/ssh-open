@@ -1,6 +1,37 @@
+import logging
+
 import pytest
 
-from ssh_open.ssh_wrapper import build_ssh_command, get_asset
+from ssh_open.ssh_wrapper import build_ssh_command, get_asset, setup_logging
+
+
+@pytest.fixture
+def clean_root_logger():
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    yield root
+    for handler in root.handlers:
+        if handler not in saved_handlers:
+            handler.close()
+    root.handlers, root.level = saved_handlers, saved_level
+
+
+@pytest.mark.parametrize(
+    ("verbose", "term_level"), [(False, logging.WARNING), (True, logging.INFO)]
+)
+def test_setup_logging(clean_root_logger, tmp_path, verbose, term_level):
+    saved = clean_root_logger.handlers[:]
+    log_file = tmp_path / "sub" / "ssh-open.log"
+    setup_logging(verbose=verbose, log_file=log_file)
+
+    added = [h for h in clean_root_logger.handlers if h not in saved]
+    file_handler, term_handler = added
+    assert isinstance(file_handler, logging.FileHandler)
+    assert term_handler.level == term_level
+
+    logging.getLogger("ssh_open.test").info("hello")
+    file_handler.flush()
+    assert "hello" in log_file.read_text()
 
 
 @pytest.mark.parametrize("name", ["browser", "env", "find-sock"])

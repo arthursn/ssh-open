@@ -3,14 +3,16 @@ import asyncio
 import contextlib
 import importlib.resources
 import logging
+import logging.handlers
 import shlex
 import subprocess
+import sys
 import uuid
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
 import tomli
-from platformdirs import user_config_dir
+from platformdirs import user_config_dir, user_log_dir
 
 from .listener import Listener
 
@@ -27,6 +29,9 @@ REMOTE_SOCK_SUBDIR = "sock"
 
 DEFAULT_TIMEOUT_SEC = 30
 DEFAULT_LISTENER_PORT = 0  # 0 = let the OS pick a free port
+DEFAULT_LOG_FILE = Path(user_log_dir("ssh-open")) / "ssh-open.log"
+LOG_FILE_MAX_BYTES = 1_000_000
+LOG_FILE_BACKUPS = 3
 
 
 def load_config() -> dict:
@@ -36,6 +41,52 @@ def load_config() -> dict:
         with open(config_path, "rb") as f:
             return tomli.load(f)
     return {}
+
+
+class _TerminalFormatter(logging.Formatter):
+    """Format for a terminal the interactive ssh session may hold in raw mode.
+
+    In raw mode a bare "\\n" doesn't return the carriage, so start each record
+    on a fresh line and end it with "\\r\\n".
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return "\r" + super().format(record).replace("\n", "\r\n")
+
+
+def setup_logging(
+    verbose: bool = False, log_file: Path | None = DEFAULT_LOG_FILE
+) -> None:
+    """Log everything to a file and only warnings (or all, if verbose) to stderr.
+
+    stderr is the same terminal as the interactive ssh session, so routine
+    messages there would land on top of whatever the user is typing.
+    """
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+
+    if log_file is not None:
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.handlers.RotatingFileHandler(
+                log_file,
+                maxBytes=LOG_FILE_MAX_BYTES,
+                backupCount=LOG_FILE_BACKUPS,
+                encoding="utf-8",
+            )
+        except OSError as e:
+            print(f"ssh-open: cannot open log file {log_file}: {e}", file=sys.stderr)
+        else:
+            file_handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            )
+            root.addHandler(file_handler)
+
+    term_handler = logging.StreamHandler(sys.stderr)
+    term_handler.setLevel(logging.INFO if verbose else logging.WARNING)
+    term_handler.setFormatter(_TerminalFormatter("ssh-open: %(message)s"))
+    term_handler.terminator = "\r\n"
+    root.addHandler(term_handler)
 
 
 def get_asset(name: str) -> Traversable:
@@ -84,7 +135,12 @@ def push_assets(ssh_host: str, ssh_args: list[str]) -> None:
         log.info(f"Transferred asset '{asset_name}' to {ssh_host}:{remote_path}")
 
     subprocess.run(
-        ["ssh", *ssh_args, ssh_host, f"chmod +x {REMOTE_BROWSER_PATH} {REMOTE_FIND_SOCK_PATH}"],
+        [
+            "ssh",
+            *ssh_args,
+            ssh_host,
+            f"chmod +x {REMOTE_BROWSER_PATH} {REMOTE_FIND_SOCK_PATH}",
+        ],
         check=True,
     )
     log.info("Assets successfully pushed and permissions set.")
@@ -132,11 +188,6 @@ async def run(
     port: int,
     timeout: int,
 ) -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-    )
-
     listener = Listener(host=ssh_host, port=port, timeout=timeout)
     await listener.start()
     serve_task = asyncio.create_task(listener.serve())
@@ -195,7 +246,25 @@ def main() -> None:
         default=(default := config.get("timeout", DEFAULT_TIMEOUT_SEC)),
         help=f"Tunnel idle timeout in seconds (default: {default})",
     )
+    # Long options only: short ones (e.g. -v) belong to ssh and are passed through.
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=config.get("verbose", False),
+        help="Also print informational messages to the terminal",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=(
+            default := Path(config.get("log_file", DEFAULT_LOG_FILE)).expanduser()
+        ),
+        help=f"Log file (default: {default})",
+    )
     our_args, ssh_extra = parser.parse_known_args()
+
+    setup_logging(verbose=our_args.verbose, log_file=our_args.log_file)
+    log.info(f"Logging to {our_args.log_file}")
 
     asyncio.run(
         run(
